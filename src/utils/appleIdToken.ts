@@ -3,8 +3,10 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 
 export const APPLE_ISSUER = 'https://appleid.apple.com';
-/** The mobile app's bundle ID: Apple issues its identity tokens for it. */
-export const APPLE_AUDIENCE = 'org.youdescribe.mobile';
+/** The mobile app's bundle ID: Apple issues its identity tokens for it. The app ships as an update to YouDescribeX. */
+export const APPLE_AUDIENCE = 'org.youdescribe.youdescribex';
+/** Bundle ID of the TestFlight builds made before the move; their tokens are still accepted. */
+const LEGACY_APPLE_AUDIENCE = 'org.youdescribe.mobile';
 const APPLE_KEYS_URL = 'https://appleid.apple.com/auth/keys';
 // Apple rotates its signing keys, so an unknown key ID triggers a refetch, but at most this often.
 const REFETCH_INTERVAL_MS = 60_000;
@@ -46,7 +48,7 @@ export async function verifyAppleIdentityToken(token: string): Promise<AppleIden
   const payload = jwt.verify(token, await keyFor(decoded.header.kid), {
     algorithms: ['RS256'],
     issuer: APPLE_ISSUER,
-    audience: APPLE_AUDIENCE,
+    audience: [APPLE_AUDIENCE, LEGACY_APPLE_AUDIENCE],
   });
   if (!payload.sub) throw new Error('Apple identity token has no subject');
   return {
