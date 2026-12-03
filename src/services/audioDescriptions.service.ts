@@ -26,6 +26,7 @@ import { logger } from '../utils/logger';
 import { AuthorizationError } from '../utils/customErrors';
 import { getYouTubeVideoStatus, isEmpty, nowUtc } from '../utils/util';
 import { isVideoAvailable } from '../utils/videos.util';
+import { AI_DRAFT_PENDING_TTS, deletePendingAiDraft } from '../utils/aiDraft.utils';
 import cacheService from '../utils/cacheService';
 import GpuUtilsService from './gpu_utils.service';
 import sendEmail from '../utils/emailService';
@@ -159,6 +160,17 @@ class AudioDescriptionsService {
         const aiUser = await MongoUsersModel.findById(aiUserObjectId);
         if (!aiUser) throw new HttpException(404, "ai User doesn't exist");
         let vid: any = await getYouTubeVideoStatus(youtube_id);
+        // A draft from an earlier run of this video may still be waiting for TTS, e.g. when
+        // queue recovery re-sent the request after a restart. Remove it so the video never
+        // ends up with two AI drafts. Matched on status, not user: the pipeline rewrites
+        // aiUserId (see the comment on the request update below), and only AI drafts ever
+        // carry this status.
+        if (vid) {
+          const stalePending = await MongoAudio_Descriptions_Model.find({ video: vid._id, status: AI_DRAFT_PENDING_TTS }, { _id: 1 });
+          for (const stale of stalePending) {
+            await deletePendingAiDraft(stale._id.toString(), `superseded by a new AI draft for ${youtube_id}`);
+          }
+        }
         const ad = new MongoAudio_Descriptions_Model();
         if (!ad) throw new HttpException(409, "Audio Descriptions couldn't be created");
         if (vid) {
@@ -237,25 +249,29 @@ class AudioDescriptionsService {
         );
         if (!new_timestamp) throw new HttpException(409, "Dialog Timestamps couldn't be created");
 
+        // Hidden until TTS succeeds. Only text exists at this point; the pipeline's next call
+        // (processAllClipsInDB) generates the audio, and only then is the draft switched to
+        // 'draft', the request marked completed and the requesters emailed.
+        ad.set('status', AI_DRAFT_PENDING_TTS);
         await ad.save();
+        // The request stays 'processing' until TTS finishes. Recording tts_started_at also
+        // refreshes updatedAt, so the stale-request sweeper does not fail a job that is
+        // still generating audio. Best effort: a failure here must not fail the call, since
+        // the draft is already saved.
         // Filter by youtube_id + status='processing' only. The AI pipeline rewrites
         // aiUserId to a model-specific value (see prepare_final_data.py) so the value
         // in the callback payload doesn't match what the dispatcher wrote. Matching on
         // the in-flight status is robust to that rewrite.
-        const result = await MongoAICaptionRequestModel.updateOne({ youtube_id, status: 'processing' }, { $set: { status: 'completed' } });
-        if (result.matchedCount === 0) {
-          logger.error(`No caption request matched for ${youtube_id} (aiUserId reported by AI=${aiUserId})`);
-        } else {
-          logger.info(`Marked caption request ${youtube_id} as completed`);
-        }
         try {
-          const gpuUtils = new GpuUtilsService();
-          const ydx_app_host = process.env.FRONTEND_URL || 'http://localhost:3000';
-          await gpuUtils.notifyAiDescriptions(youtube_id, ad._id.toString(), ydx_app_host, []);
-          logger.info(`Notification trigger for ${youtube_id} initiated successfully.`);
+          const result = await MongoAICaptionRequestModel.updateOne({ youtube_id, status: 'processing' }, { $set: { tts_started_at: new Date() } });
+          if (result.matchedCount === 0) {
+            logger.error(`No caption request matched for ${youtube_id} (aiUserId reported by AI=${aiUserId})`);
+          } else {
+            logger.info(`Saved AI draft ${ad._id} for ${youtube_id}; hidden until TTS finishes`);
+          }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          logger.error(`Notification failed: ${message}`);
+          logger.error(`Failed to record tts_started_at for ${youtube_id}: ${message}`);
         }
 
         return ad;
