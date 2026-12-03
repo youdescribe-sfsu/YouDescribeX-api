@@ -57,7 +57,10 @@ class AudioDescriptionsService {
         _id: audio_description_id,
       });
 
-      if (!audioDescriptions) throw new HttpException(409, "Audio Description for this YouTube Video doesn't exist");
+      // An AI draft still waiting for TTS is treated as if it did not exist.
+      if (!audioDescriptions || audioDescriptions.status === AI_DRAFT_PENDING_TTS) {
+        throw new HttpException(409, "Audio Description for this YouTube Video doesn't exist");
+      }
 
       // The editor is the only consumer of this endpoint, so restrict it to the owner.
       // `userId` was previously accepted and ignored, letting any signed-in user load
@@ -555,7 +558,11 @@ class AudioDescriptionsService {
       _id: audioDescriptionId,
     });
 
-    if (!audioDescriptions) throw new HttpException(409, "Audio Description for this YouTube Video doesn't exist");
+    // An AI draft still waiting for TTS is treated as if it did not exist, even with
+    // preview=true: it has no audio yet.
+    if (!audioDescriptions || audioDescriptions.status === AI_DRAFT_PENDING_TTS) {
+      throw new HttpException(409, "Audio Description for this YouTube Video doesn't exist");
+    }
 
     if (!preview && audioDescriptions.status !== 'published') throw new HttpException(409, 'Audio Description for this YouTube Video is not published');
 

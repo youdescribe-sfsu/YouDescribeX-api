@@ -26,6 +26,7 @@ import { VideoNotFoundError, AIProcessingError } from '../utils/customErrors';
 import moment from 'moment';
 import { PipelineFailureDto } from '../dtos/pipelineFailure.dto';
 import cacheService from '../utils/cacheService';
+import { AI_DRAFT_PENDING_TTS } from '../utils/aiDraft.utils';
 
 class UserService {
   private videoProcessingQueue: Array<{
@@ -1393,7 +1394,8 @@ class UserService {
               {
                 $match: {
                   $expr: {
-                    $and: [{ $eq: ['$video', '$$videoId'] }, { $eq: ['$user', new ObjectId(AI_USER_ID)] }],
+                    // Skip an AI draft still waiting for TTS so its id is not exposed early.
+                    $and: [{ $eq: ['$video', '$$videoId'] }, { $eq: ['$user', new ObjectId(AI_USER_ID)] }, { $ne: ['$status', AI_DRAFT_PENDING_TTS] }],
                   },
                 },
               },
@@ -1630,7 +1632,7 @@ class UserService {
             }
 
             // Get audio description data
-            const audioDescription = await MongoAudio_Descriptions_Model.findOne({ video: videoData._id })
+            const audioDescription = await MongoAudio_Descriptions_Model.findOne({ video: videoData._id, status: { $ne: AI_DRAFT_PENDING_TTS } })
               .select('_id status overall_rating_votes_average overall_rating_votes_counter overall_rating_votes_sum')
               .lean();
 
