@@ -27,7 +27,7 @@ import moment from 'moment';
 import { PipelineFailureDto } from '../dtos/pipelineFailure.dto';
 import { AdaptADRequestDto } from '../dtos/adaptADRequest.dto';
 import cacheService from '../utils/cacheService';
-import { AI_DRAFT_PENDING_TTS, deletePendingAiDraft } from '../utils/aiDraft.utils';
+import { AI_DRAFT_PENDING_TTS, completeIfAiDraftPublished, deletePendingAiDraft } from '../utils/aiDraft.utils';
 
 // Returned when a user requests a video whose AI draft is only waiting for TTS: the user
 // was added to the request and will be emailed when it is ready. The frontend only
@@ -761,6 +761,16 @@ class UserService {
    */
   public async recoverPendingQueue(): Promise<void> {
     try {
+      // A restart right after an AI draft was published, but before its request was
+      // completed, leaves the request 'processing'. Finish those first (any age): they
+      // must be neither re-sent to the pipeline nor failed out later.
+      const inFlight = await MongoAICaptionRequestModel.find({ status: 'processing' }, { youtube_id: 1 });
+      for (const req of inFlight) {
+        if (await completeIfAiDraftPublished(req.youtube_id)) {
+          logger.info(`Queue recovery: ${req.youtube_id} had already finished; completed its request`);
+        }
+      }
+
       // Reclaim ONLY stale 'processing' (older than the stale threshold = its pipeline died);
       // flip just those to 'pending' so the dispatcher's countDocuments('processing') count is
       // accurate and they get re-driven. Fresh 'processing' is untouched — its live pipeline

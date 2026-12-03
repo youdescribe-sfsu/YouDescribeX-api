@@ -1,7 +1,13 @@
 import fs from 'fs';
-import { isValidObjectId } from 'mongoose';
+import { isValidObjectId, Types } from 'mongoose';
 import { AUDIO_DIRECTORY } from '../config';
-import { MongoAICaptionRequestModel, MongoAudioClipsModel, MongoAudio_Descriptions_Model, MongoVideosModel } from '../models/mongodb/init-models.mongo';
+import {
+  MongoAICaptionRequestModel,
+  MongoAudioClipsModel,
+  MongoAudio_Descriptions_Model,
+  MongoUsersModel,
+  MongoVideosModel,
+} from '../models/mongodb/init-models.mongo';
 import GpuUtilsService from '../services/gpu_utils.service';
 import cacheService from './cacheService';
 import { logger } from './logger';
@@ -177,4 +183,83 @@ const completeRequestAndNotify = async (filter: Record<string, unknown>, youtube
   await new GpuUtilsService().notifyAiDescriptions(youtubeId, adId, ydxAppHost, []);
   logger.info(`Notification trigger for ${youtubeId} initiated successfully.`);
   return true;
+};
+
+/**
+ * Recovers from a crash between publishing an AI draft and completing its request: the
+ * draft is already 'draft' (visible, with audio) but the request is still 'processing'.
+ * If such a draft exists for this video, created after the request was, complete the
+ * request and send the "ready" email instead of letting it be failed or re-sent.
+ *
+ * The draft must be owned by an AI user (any of them: the pipeline rewrites aiUserId),
+ * so a user's own draft for the same video never counts. Never throws.
+ *
+ * @returns true if the request was completed here.
+ */
+export const completeIfAiDraftPublished = async (youtubeId: string): Promise<boolean> => {
+  try {
+    const request = await MongoAICaptionRequestModel.findOne({ youtube_id: youtubeId, status: 'processing' });
+    if (!request) return false;
+    const video = await MongoVideosModel.findOne({ youtube_id: youtubeId }, { _id: 1 });
+    if (!video) return false;
+
+    // Drafts created at or after the request (ObjectIds embed their creation time).
+    const requestCreatedAt: Date | undefined = request.get('createdAt');
+    const sinceId = Types.ObjectId.createFromTime(Math.floor((requestCreatedAt?.getTime() ?? 0) / 1000));
+    const candidates = await MongoAudio_Descriptions_Model.find({ video: video._id, status: 'draft', _id: { $gte: sinceId } }, { _id: 1, user: 1 }).sort({
+      _id: -1,
+    });
+    for (const draft of candidates) {
+      if (!(await MongoUsersModel.exists({ _id: draft.user, user_type: 'AI' }))) continue;
+      const completed = await completeRequestAndNotify({ _id: request._id }, youtubeId, draft._id.toString());
+      if (completed) logger.warn(`[aiDraft] Request for ${youtubeId} was still processing although AI draft ${draft._id} is published; completed it now`);
+      return completed;
+    }
+    return false;
+  } catch (err: any) {
+    logger.error(`[aiDraft] completeIfAiDraftPublished failed for ${youtubeId}: ${err?.message ?? err}`);
+    return false;
+  }
+};
+
+/**
+ * Delete every AI draft of this video that is still pending TTS. Used when its request
+ * is failed out, so the hidden draft does not linger.
+ *
+ * @returns how many drafts were deleted.
+ */
+export const deletePendingAiDraftsForVideo = async (youtubeId: string, reason: string): Promise<number> => {
+  const video = await MongoVideosModel.findOne({ youtube_id: youtubeId }, { _id: 1 });
+  if (!video) return 0;
+  const drafts = await MongoAudio_Descriptions_Model.find({ video: video._id, status: AI_DRAFT_PENDING_TTS }, { _id: 1 });
+  let deleted = 0;
+  for (const draft of drafts) {
+    if (await deletePendingAiDraft(draft._id.toString(), reason)) deleted++;
+  }
+  return deleted;
+};
+
+/**
+ * Catch-all for hidden drafts nobody will finish: pending TTS for longer than maxAgeMs
+ * and with no 'processing' request for their video (e.g. the request was deleted, or the
+ * server died before the sweeper could link the two). Age comes from the ObjectId, so no
+ * extra field is needed. Never throws.
+ *
+ * @returns how many drafts were deleted.
+ */
+export const sweepOrphanPendingAiDrafts = async (maxAgeMs: number): Promise<number> => {
+  try {
+    const cutoffId = Types.ObjectId.createFromTime(Math.floor((Date.now() - maxAgeMs) / 1000));
+    const stale = await MongoAudio_Descriptions_Model.find({ status: AI_DRAFT_PENDING_TTS, _id: { $lt: cutoffId } }, { _id: 1, video: 1 });
+    let deleted = 0;
+    for (const draft of stale) {
+      const video = await MongoVideosModel.findById(draft.video, { youtube_id: 1 });
+      if (video && (await MongoAICaptionRequestModel.exists({ youtube_id: video.youtube_id, status: 'processing' }))) continue;
+      if (await deletePendingAiDraft(draft._id.toString(), 'orphaned: pending TTS for too long with no processing request')) deleted++;
+    }
+    return deleted;
+  } catch (err: any) {
+    logger.error(`[aiDraft] sweepOrphanPendingAiDrafts failed: ${err?.message ?? err}`);
+    return 0;
+  }
 };
