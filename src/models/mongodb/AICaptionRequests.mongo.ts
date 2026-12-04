@@ -5,6 +5,7 @@ export interface IAICaptionRequest extends Document {
   ai_user_id: string;
   status: 'pending' | 'completed';
   caption_requests: Schema.Types.ObjectId[];
+  tts_started_at?: Date;
 }
 
 const AICaptionRequestSchema: Schema = new Schema(
@@ -28,6 +29,12 @@ const AICaptionRequestSchema: Schema = new Schema(
         required: true,
       },
     ],
+    // Set when the AI draft's text is saved (pipeline Call 1) and TTS is about to run.
+    // Writing it also refreshes updatedAt, which restarts the stale-request sweeper's clock.
+    tts_started_at: {
+      type: Date,
+      required: false,
+    },
   },
   { collection: 'AICaptionRequests', timestamps: true },
 );

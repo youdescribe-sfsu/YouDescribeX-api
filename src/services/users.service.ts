@@ -27,6 +27,15 @@ import moment from 'moment';
 import { PipelineFailureDto } from '../dtos/pipelineFailure.dto';
 import { AdaptADRequestDto } from '../dtos/adaptADRequest.dto';
 import cacheService from '../utils/cacheService';
+import { AI_DRAFT_PENDING_TTS, completeIfAiDraftPublished, deletePendingAiDraft } from '../utils/aiDraft.utils';
+
+// Returned when a user requests a video whose AI draft is only waiting for TTS: the user
+// was added to the request and will be emailed when it is ready. The frontend only
+// checks that a body is present, then shows its usual "you will receive an email" toast.
+const AI_DRAFT_IN_PROGRESS_RESPONSE = {
+  message: 'An AI description for this video is being finished. You will receive an email when it is ready.',
+  status: 'processing',
+};
 
 class UserService {
   private videoProcessingQueue: Array<{
@@ -576,6 +585,11 @@ class UserService {
       await cacheService.invalidateByPrefix(`ai_requests_${userData._id}`);
       logger.info(`Invalidated cache for user ${userData._id} after requesting AI description`);
 
+      // An AI draft for this video may be waiting for TTS: join its request instead.
+      if (await this.joinPendingAiDraft(userData, youtube_id)) {
+        return AI_DRAFT_IN_PROGRESS_RESPONSE;
+      }
+
       // Check if we already have an AI description for this video
       const aiAudioDescriptions = await this.checkIfVideoHasAudioDescription(youtube_id, AI_USER_ID, userData._id);
       if (aiAudioDescriptions) {
@@ -620,6 +634,11 @@ class UserService {
 
       await cacheService.invalidateByPrefix(`ai_requests_${userData._id}`);
       logger.info(`Invalidated cache for user ${userData._id} after requesting AI description`);
+
+      // An AI draft for this video may be waiting for TTS: join its request instead.
+      if (await this.joinPendingAiDraft(userData, youtube_id)) {
+        return AI_DRAFT_IN_PROGRESS_RESPONSE;
+      }
 
       // Check if we already have an AI description for this video
       const aiAudioDescriptions = await this.checkIfVideoHasAudioDescription(youtube_id, AI_USER_ID, userId);
@@ -742,6 +761,16 @@ class UserService {
    */
   public async recoverPendingQueue(): Promise<void> {
     try {
+      // A restart right after an AI draft was published, but before its request was
+      // completed, leaves the request 'processing'. Finish those first (any age): they
+      // must be neither re-sent to the pipeline nor failed out later.
+      const inFlight = await MongoAICaptionRequestModel.find({ status: 'processing' }, { youtube_id: 1 });
+      for (const req of inFlight) {
+        if (await completeIfAiDraftPublished(req.youtube_id)) {
+          logger.info(`Queue recovery: ${req.youtube_id} had already finished; completed its request`);
+        }
+      }
+
       // Reclaim ONLY stale 'processing' (older than the stale threshold = its pipeline died);
       // flip just those to 'pending' so the dispatcher's countDocuments('processing') count is
       // accurate and they get re-driven. Fresh 'processing' is untouched — its live pipeline
@@ -1061,6 +1090,41 @@ class UserService {
         `;
   }
 
+  /**
+   * Handles a request for a video whose AI draft has its text saved but is still
+   * waiting for TTS. Checked before checkIfVideoHasAudioDescription, which would
+   * otherwise copy that draft (with no audio yet) for the user.
+   *
+   * - Draft pending and its request still processing: add the user to the request so
+   *   they get the "ready" email with everyone else. Returns true; the caller must not
+   *   queue, copy, run TTS or send a link.
+   * - Draft pending but no processing request: it was left behind by a crash. Delete it
+   *   and return false, so the request is handled as if there were no draft.
+   *
+   * Drafts are matched on video + status, not on the AI user: the pipeline rewrites
+   * aiUserId, and only AI drafts ever carry this status.
+   */
+  private async joinPendingAiDraft(userData: IUser, youtube_id: string): Promise<boolean> {
+    const video = await MongoVideosModel.findOne({ youtube_id }, { _id: 1 });
+    if (!video) return false;
+
+    const pendingDrafts = await MongoAudio_Descriptions_Model.find({ video: video._id, status: AI_DRAFT_PENDING_TTS }, { _id: 1 });
+    if (pendingDrafts.length === 0) return false;
+
+    const liveRequest = await MongoAICaptionRequestModel.exists({ youtube_id, status: 'processing' });
+    if (liveRequest) {
+      const added = await this.increaseRequestCount(youtube_id, userData._id.toString(), AI_USER_ID);
+      if (!added) throw new AIProcessingError('Error incrementing counter');
+      logger.info(`AI draft for ${youtube_id} is waiting for TTS; added user ${userData._id} to its request`);
+      return true;
+    }
+
+    for (const draft of pendingDrafts) {
+      await deletePendingAiDraft(draft._id.toString(), `orphaned: no processing request for ${youtube_id}`);
+    }
+    return false;
+  }
+
   private async checkIfVideoHasAudioDescription(youtubeVideoId: string, aiUserId: string, userId: string): Promise<boolean | mongoose.Types.ObjectId> {
     const userIdObject = await MongoUsersModel.findById(userId);
 
@@ -1118,6 +1182,8 @@ class UserService {
         $match: {
           'video_ad_user.user_type': 'AI',
           'video_ad_user._id': aiUser._id,
+          // Never copy an AI draft that has no audio yet (see joinPendingAiDraft).
+          'video_ad.status': { $ne: AI_DRAFT_PENDING_TTS },
         },
       },
     ]);
@@ -1394,7 +1460,8 @@ class UserService {
               {
                 $match: {
                   $expr: {
-                    $and: [{ $eq: ['$video', '$$videoId'] }, { $eq: ['$user', new ObjectId(AI_USER_ID)] }],
+                    // Skip an AI draft still waiting for TTS so its id is not exposed early.
+                    $and: [{ $eq: ['$video', '$$videoId'] }, { $eq: ['$user', new ObjectId(AI_USER_ID)] }, { $ne: ['$status', AI_DRAFT_PENDING_TTS] }],
                   },
                 },
               },
@@ -1631,7 +1698,7 @@ class UserService {
             }
 
             // Get audio description data
-            const audioDescription = await MongoAudio_Descriptions_Model.findOne({ video: videoData._id })
+            const audioDescription = await MongoAudio_Descriptions_Model.findOne({ video: videoData._id, status: { $ne: AI_DRAFT_PENDING_TTS } })
               .select('_id status overall_rating_votes_average overall_rating_votes_counter overall_rating_votes_sum')
               .lean();
 
