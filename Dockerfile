@@ -2,6 +2,9 @@ FROM node:18-alpine
 
 WORKDIR /app
 
+# ffmpeg converts browser voice recordings (WebM) to mp3
+RUN apk add --no-cache ffmpeg
+
 COPY package*.json ./
 RUN npm install
 
