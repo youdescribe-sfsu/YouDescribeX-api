@@ -12,7 +12,10 @@ import { getYouTubeVideoStatus } from '../utils/util';
 import { deepCopyAudioClip, repairMissingTtsAudio } from '../utils/audioClips.util';
 import { deepCopyAudioDescriptionWithoutNewClips, findExistingCollaborativeDraft, updateAutoClips, updateContributions } from '../utils/audiodescriptions.util';
 import { PipelineFailureDto } from '../dtos/pipelineFailure.dto';
+import { AdaptADRequestDto } from '../dtos/adaptADRequest.dto';
 import { AuthenticationError } from '../utils/customErrors';
+import { HttpException } from '../exceptions/HttpException';
+import { isPendingAiDraft } from '../utils/aiDraft.utils';
 
 class UsersController {
   public userService = new userService();
@@ -199,6 +202,10 @@ class UsersController {
       if (!user) throw new Error('User not found');
       const videoId: string = req.body.youtubeVideoId;
       const audio_description_id = req.body.oldDescriberId;
+      // An AI draft still waiting for TTS has no audio and is hidden everywhere; don't copy it.
+      if (await isPendingAiDraft(audio_description_id)) {
+        throw new HttpException(404, 'Audio Description not found');
+      }
       const existingCollaborativeDraftId = await findExistingCollaborativeDraft(audio_description_id, user._id);
 
       if (existingCollaborativeDraftId) {
@@ -466,6 +473,16 @@ class UsersController {
       const failureData: PipelineFailureDto = req.body;
       await this.userService.handlePipelineFailure(failureData);
       res.status(200).json({ message: 'Pipeline failure handled successfully' });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  public adaptADGenerateAnswer = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const requestBody: AdaptADRequestDto = req.body;
+      const response = await this.userService.adaptADGenerateAnswer(requestBody);
+      res.status(200).json(response);
     } catch (error) {
       next(error);
     }

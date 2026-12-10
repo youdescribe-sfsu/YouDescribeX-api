@@ -28,6 +28,7 @@ import mongoose from 'mongoose';
 import cacheService from '../utils/cacheService';
 import YoutubeCacheService from './youtube-cache.service';
 import { getResolvedVideoDurationSeconds } from '../utils/youtube-metadata.util';
+import { AI_DRAFT_PENDING_TTS } from '../utils/aiDraft.utils';
 
 class VideosService {
   // Single-flight guard for getHomePageVideos: when a cache key is being (re)built,
@@ -239,7 +240,9 @@ class VideosService {
 
       const newVideo = video.toJSON();
 
-      const audioDescriptions = newVideo.audio_descriptions.slice();
+      // AI drafts still waiting for TTS have no audio yet: hide them from the video and
+      // embed pages (the frontend shows AI-owned descriptions whatever their status).
+      const audioDescriptions = newVideo.audio_descriptions.filter(ad => ad?.status !== AI_DRAFT_PENDING_TTS);
       newVideo.audio_descriptions = [];
 
       async function processAudioDescription(ad) {
