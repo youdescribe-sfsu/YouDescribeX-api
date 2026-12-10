@@ -60,6 +60,12 @@ export const POLISH_MIN_EXTRA_WORDS = 5;
 export const STYLE_MIN_WORDS = 8;
 const STYLE_TOO_SHORT_REASON = 'The description is too short for a style change: there is nothing to rearrange.';
 
+// xiao1009 Translate needs room rather than a target. The length limit is counted in space-separated
+// words, and a sentence in a language written without spaces (Chinese, Japanese) counts as one word,
+// so the limit is the original plus a generous allowance instead of a ratio alone.
+export const TRANSLATE_LENGTH_RATIO = 2;
+export const TRANSLATE_MIN_EXTRA_WORDS = 60;
+
 // Leijie Every Style option shares one shell; only the name and the block of focus rules differ.
 const buildStyleInstruction = (styleName: string, styleRules: string[]): string =>
   [
@@ -212,6 +218,24 @@ const PRESETS = [
       'If an explanation would go over the length limit, keep the term and skip the explanation.',
       'No idioms or figures of speech.',
     ]),
+  },
+  // xiao1009 Translate: text in, English out. English is the only target because the system prompt
+  // (refine.prompt.ts, LAYER 4) already asks for spoken English. Quoted on-screen text stays as
+  // written, which is core constraint 4 of that prompt.
+  {
+    id: 'translate-to-english',
+    label: 'Translate to English',
+    lengthRatio: TRANSLATE_LENGTH_RATIO,
+    minExtraWords: TRANSLATE_MIN_EXTRA_WORDS,
+    temperature: 0.2,
+    instruction: [
+      'Translate this description into English.',
+      '- Translate the whole description, even though that changes every word. This is what the task asks for.',
+      '- Keep every fact. Do not add, remove, or explain anything.',
+      '- Keep names of people, characters, places, and brands as they are.',
+      '- Write natural spoken English, not a word-for-word translation.',
+      '- If the description is already in English, return it unchanged.',
+    ].join('\n'),
   },
 ] as const;
 

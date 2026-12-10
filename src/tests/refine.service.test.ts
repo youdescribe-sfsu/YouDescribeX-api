@@ -321,6 +321,23 @@ describe('RefineService.getSuggestion — prompt assembly', () => {
     expect(mockedCallLlmChat.mock.calls[1][0].userPrompt).toContain('LENGTH LIMIT: 16 words or fewer.');
   });
 
+  // xiao1009 Translate gets its limit from TRANSLATE_MIN_EXTRA_WORDS, not from the ratio alone: the
+  // second call is a Chinese sentence, which has no spaces and so counts as a single word.
+  it('sends the Translate task with room for a longer translation', async () => {
+    stubHappyWorld();
+    const service = new RefineService();
+
+    await service.getSuggestion({ ...baseInput, presetId: 'translate-to-english' });
+    await service.getSuggestion({ ...baseInput, presetId: 'translate-to-english', currentText: '一个男人慢慢走过街道。' });
+
+    expect(mockedCallLlmChat.mock.calls[0][0].userPrompt).toContain('TASK: Translate this description into English.');
+    // max(13 × 2, 13 + 60)
+    expect(mockedCallLlmChat.mock.calls[0][0].userPrompt).toContain('LENGTH LIMIT: 73 words or fewer.');
+    // A sentence without spaces counts as one word: max(1 × 2, 1 + 60)
+    expect(mockedCallLlmChat.mock.calls[1][0].userPrompt).toContain('LENGTH LIMIT: 61 words or fewer.');
+    expect(mockedCallLlmChat.mock.calls[0][0].temperature).toBe(0.2);
+  });
+
   it('sends no length limit for a free-text request', async () => {
     stubHappyWorld();
 
