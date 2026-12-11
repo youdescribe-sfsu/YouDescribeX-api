@@ -5,18 +5,25 @@ import AudioClipsService from '../services/audioClips.service';
 import { IUser } from '../models/mongodb/User.mongo';
 import { MongoAudioClipsModel } from '../models/mongodb/init-models.mongo';
 import { AuthenticationError } from '../utils/customErrors';
+import { finishAiDraftAfterTts } from '../utils/aiDraft.utils';
 
 export class AudioClipsController {
   public audioClipsService = new AudioClipsService();
 
+  // The AI pipeline calls this right after saving an AI draft's text (Call 2). After TTS,
+  // finishAiDraftAfterTts publishes or cleans up that draft; for any other description it
+  // does nothing. It never throws, so the response is the same as before either way.
   public processAllClipsInDB = async (req: Request, res: Response, next: NextFunction) => {
+    const audioDescriptionAdId: string = req.params.adId;
+    let processedAudioClips: Awaited<ReturnType<AudioClipsService['processAllClipsInDB']>>;
     try {
-      const audioDescriptionAdId: string = req.params.adId;
-      const processedAudioClips = await this.audioClipsService.processAllClipsInDB(audioDescriptionAdId);
-      res.status(200).json(processedAudioClips);
+      processedAudioClips = await this.audioClipsService.processAllClipsInDB(audioDescriptionAdId);
     } catch (error) {
-      next(error);
+      await finishAiDraftAfterTts(audioDescriptionAdId, error);
+      return next(error);
     }
+    await finishAiDraftAfterTts(audioDescriptionAdId);
+    res.status(200).json(processedAudioClips);
   };
 
   public updateAudioClipTitle = async (req: Request, res: Response, next: NextFunction) => {
