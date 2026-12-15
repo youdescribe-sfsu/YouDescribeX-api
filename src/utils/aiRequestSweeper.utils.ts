@@ -3,6 +3,7 @@ import axios from 'axios';
 import { MongoAICaptionRequestModel } from '../models/mongodb/init-models.mongo';
 import GpuUtilsService from '../services/gpu_utils.service';
 import { notifyAdmins } from './adminNotify.utils';
+import { completeIfAiDraftPublished, deletePendingAiDraftsForVideo, sweepOrphanPendingAiDrafts } from './aiDraft.utils';
 import { logger } from './logger';
 
 // How long an AICaptionRequest may sit in `processing` before we get suspicious.
@@ -20,6 +21,11 @@ const STALE_PROCESSING_MS = 4 * 60 * 60 * 1000; // 4 hours
  * Deleting the zombie also clears the queue's busy-check.
  */
 export const sweepStuckAiCaptionRequests = async (): Promise<void> => {
+  // Hidden AI drafts that nobody will finish (no processing request left for them).
+  // Independent of the AI /status check below: with no request, nothing is working on it.
+  const orphanDrafts = await sweepOrphanPendingAiDrafts(STALE_PROCESSING_MS);
+  if (orphanDrafts > 0) logger.info(`[sweeper] Deleted ${orphanDrafts} orphaned AI draft(s) pending TTS > 4h`);
+
   const cutoff = new Date(Date.now() - STALE_PROCESSING_MS);
 
   const stale = await MongoAICaptionRequestModel.find({ status: 'processing', updatedAt: { $lt: cutoff } }, { _id: 1, youtube_id: 1 });
@@ -46,10 +52,20 @@ export const sweepStuckAiCaptionRequests = async (): Promise<void> => {
     if (active.includes(rec.youtube_id)) continue; // AI is still running it — not dead
 
     try {
+      // The job may in fact have finished: its AI draft is published but the server died
+      // before the request was completed. Then send the "ready" email, not a failure.
+      if (await completeIfAiDraftPublished(rec.youtube_id)) {
+        logger.info(`[sweeper] ${rec.youtube_id} had already finished; completed its request`);
+        continue;
+      }
+
       // Atomic claim: only the run that actually flips processing->failed proceeds,
       // so overlapping sweeps never email/delete the same record twice.
       const claimed = await MongoAICaptionRequestModel.updateOne({ _id: rec._id, status: 'processing' }, { $set: { status: 'failed' } });
       if (claimed.modifiedCount !== 1) continue;
+
+      // Remove the job's hidden AI draft, if Call 1 saved one before the job died.
+      await deletePendingAiDraftsForVideo(rec.youtube_id, 'request failed out by the sweeper');
 
       await gpuUtils.notifyAiDescriptionFailure(
         rec.youtube_id,

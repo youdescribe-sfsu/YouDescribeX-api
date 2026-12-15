@@ -13,6 +13,8 @@ import { deepCopyAudioClip, repairMissingTtsAudio } from '../utils/audioClips.ut
 import { deepCopyAudioDescriptionWithoutNewClips, findExistingCollaborativeDraft, updateAutoClips, updateContributions } from '../utils/audiodescriptions.util';
 import { PipelineFailureDto } from '../dtos/pipelineFailure.dto';
 import { AuthenticationError } from '../utils/customErrors';
+import { HttpException } from '../exceptions/HttpException';
+import { isPendingAiDraft } from '../utils/aiDraft.utils';
 
 class UsersController {
   public userService = new userService();
@@ -199,6 +201,10 @@ class UsersController {
       if (!user) throw new Error('User not found');
       const videoId: string = req.body.youtubeVideoId;
       const audio_description_id = req.body.oldDescriberId;
+      // An AI draft still waiting for TTS has no audio and is hidden everywhere; don't copy it.
+      if (await isPendingAiDraft(audio_description_id)) {
+        throw new HttpException(404, 'Audio Description not found');
+      }
       const existingCollaborativeDraftId = await findExistingCollaborativeDraft(audio_description_id, user._id);
 
       if (existingCollaborativeDraftId) {
